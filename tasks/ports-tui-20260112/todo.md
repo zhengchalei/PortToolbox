@@ -12,4 +12,4 @@
 [x] 权限检测与受限提示
 [x] 验证：cargo build
 [x] 验证：本机运行 10s 手动观察
-[ ] Git 闭环：commit + merge
+[x] Git 闭环：commit + merge
