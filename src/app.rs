@@ -9,6 +9,13 @@ pub enum AppMode {
     Navigation,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortGroup {
+    pub port: u16,
+    start: usize,
+    end: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct RowData {
     pub port: u16,
@@ -44,8 +51,9 @@ pub struct App {
     listeners: Vec<Listener>,
     all_rows: Vec<RowData>,
     view_rows: Vec<RowData>,
+    view_groups: Vec<PortGroup>,
 
-    selected_key: Option<(u32, u16)>,
+    selected_port: Option<u16>,
     viewport_rows: usize,
     table_state: TableState,
 }
@@ -63,7 +71,7 @@ impl App {
             is_admin: perm::is_admin(),
             status: String::new(),
             force_refresh: true,
-            show_detail: false,
+            show_detail: true,
             show_kill_modal: false,
             cpu_pct: 0.0,
             mem_used: 0,
@@ -71,7 +79,8 @@ impl App {
             listeners: Vec::new(),
             all_rows: Vec::new(),
             view_rows: Vec::new(),
-            selected_key: None,
+            view_groups: Vec::new(),
+            selected_port: None,
             viewport_rows: 10,
             table_state: TableState::default(),
             system,
@@ -160,7 +169,7 @@ impl App {
     }
 
     pub fn port_count(&self) -> usize {
-        self.view_rows.len()
+        self.view_groups.len()
     }
 
     pub fn refresh_system(&mut self) {
@@ -185,7 +194,7 @@ impl App {
     }
 
     pub fn update_listeners(&mut self, listeners: Vec<Listener>) {
-        self.selected_key = self.current_selected_key();
+        self.selected_port = self.current_selected_port();
 
         self.listeners = listeners;
         self.all_rows = self
@@ -205,8 +214,12 @@ impl App {
         self.ensure_visible();
     }
 
-    pub fn view_rows(&self) -> &[RowData] {
-        &self.view_rows
+    pub fn view_groups(&self) -> &[PortGroup] {
+        &self.view_groups
+    }
+
+    pub fn group_rows(&self, g: &PortGroup) -> &[RowData] {
+        &self.view_rows[g.start..g.end]
     }
 
     pub fn table_state_mut(&mut self) -> &mut TableState {
@@ -214,13 +227,30 @@ impl App {
     }
 
     pub fn selected_pid(&self) -> Option<u32> {
-        self.selected_row().and_then(|r| r.pid)
+        let rows = self.selected_group_rows()?;
+        let mut pid: Option<u32> = None;
+        for r in rows {
+            let Some(p) = r.pid else {
+                continue;
+            };
+            match pid {
+                None => pid = Some(p),
+                Some(v) if v == p => {}
+                Some(_) => return None,
+            }
+        }
+        pid
     }
 
-    pub fn selected_row(&self) -> Option<&RowData> {
+    pub fn selected_group(&self) -> Option<&PortGroup> {
         self.table_state
             .selected()
-            .and_then(|i| self.view_rows.get(i))
+            .and_then(|i| self.view_groups.get(i))
+    }
+
+    pub fn selected_group_rows(&self) -> Option<&[RowData]> {
+        let g = self.selected_group()?;
+        Some(self.group_rows(g))
     }
 
     pub fn clear_filter(&mut self) {
@@ -242,7 +272,7 @@ impl App {
     }
 
     pub fn select_first_row(&mut self) {
-        if self.view_rows.is_empty() {
+        if self.view_groups.is_empty() {
             self.table_state.select(None);
             return;
         }
@@ -251,21 +281,21 @@ impl App {
     }
 
     pub fn select_last_row(&mut self) {
-        if self.view_rows.is_empty() {
+        if self.view_groups.is_empty() {
             self.table_state.select(None);
             return;
         }
-        self.table_state.select(Some(self.view_rows.len() - 1));
+        self.table_state.select(Some(self.view_groups.len() - 1));
         self.ensure_visible();
     }
 
     pub fn select_next(&mut self) {
-        if self.view_rows.is_empty() {
+        if self.view_groups.is_empty() {
             self.table_state.select(None);
             return;
         }
         let next = match self.table_state.selected() {
-            Some(i) => (i + 1).min(self.view_rows.len() - 1),
+            Some(i) => (i + 1).min(self.view_groups.len() - 1),
             None => 0,
         };
         self.table_state.select(Some(next));
@@ -273,7 +303,7 @@ impl App {
     }
 
     pub fn select_prev(&mut self) {
-        if self.view_rows.is_empty() {
+        if self.view_groups.is_empty() {
             self.table_state.select(None);
             return;
         }
@@ -286,12 +316,12 @@ impl App {
     }
 
     pub fn page_down(&mut self) {
-        if self.view_rows.is_empty() {
+        if self.view_groups.is_empty() {
             return;
         }
         let step = self.viewport_rows.saturating_sub(1).max(1);
         let next = match self.table_state.selected() {
-            Some(i) => (i + step).min(self.view_rows.len() - 1),
+            Some(i) => (i + step).min(self.view_groups.len() - 1),
             None => 0,
         };
         self.table_state.select(Some(next));
@@ -299,7 +329,7 @@ impl App {
     }
 
     pub fn page_up(&mut self) {
-        if self.view_rows.is_empty() {
+        if self.view_groups.is_empty() {
             return;
         }
         let step = self.viewport_rows.saturating_sub(1).max(1);
@@ -369,51 +399,65 @@ impl App {
             .cloned()
             .filter(|r| format::fuzzy_match(&self.filter, r.port, &r.process_name))
             .collect();
-        if self.view_rows.is_empty() {
-            self.table_state.select(None);
-        } else if self.table_state.selected().is_none() {
-            self.table_state.select(Some(0));
-        }
+
+        self.rebuild_groups();
+        self.clamp_selection();
         self.ensure_visible();
     }
 
-    fn current_selected_key(&self) -> Option<(u32, u16)> {
-        let row = self.selected_row()?;
-        Some((row.pid?, row.port))
+    fn rebuild_groups(&mut self) {
+        self.view_groups.clear();
+        if self.view_rows.is_empty() {
+            return;
+        }
+
+        let mut start = 0usize;
+        while start < self.view_rows.len() {
+            let port = self.view_rows[start].port;
+            let mut end = start + 1;
+            while end < self.view_rows.len() && self.view_rows[end].port == port {
+                end += 1;
+            }
+            self.view_groups.push(PortGroup { port, start, end });
+            start = end;
+        }
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.view_groups.is_empty() {
+            self.table_state.select(None);
+            return;
+        }
+
+        if let Some(i) = self.table_state.selected() {
+            if i >= self.view_groups.len() {
+                self.table_state.select(self.view_groups.len().checked_sub(1));
+            }
+        } else {
+            self.table_state.select(Some(0));
+        }
+    }
+
+    fn current_selected_port(&self) -> Option<u16> {
+        let g = self.selected_group()?;
+        Some(g.port)
     }
 
     fn restore_selection(&mut self) {
-        // 关键逻辑：刷新后优先按 (PID,PORT) 锁定选择；其次按 PID；最后保持原 index（如果仍有效）。
-        let Some((pid, port)) = self.selected_key else {
-            if self.table_state.selected().is_none() && !self.view_rows.is_empty() {
-                self.table_state.select(Some(0));
-            }
+        // 关键逻辑：端口分组视图下，以 PORT 作为选择锚点；找不到时尽量保留 index 并做越界修正。
+        let Some(port) = self.selected_port else {
+            self.clamp_selection();
             self.ensure_visible();
             return;
         };
 
-        if let Some(i) = self
-            .view_rows
-            .iter()
-            .position(|r| r.pid == Some(pid) && r.port == port)
-        {
+        if let Some(i) = self.view_groups.iter().position(|g| g.port == port) {
             self.table_state.select(Some(i));
             self.ensure_visible();
             return;
         }
 
-        if let Some(i) = self.view_rows.iter().position(|r| r.pid == Some(pid)) {
-            self.table_state.select(Some(i));
-            self.ensure_visible();
-            return;
-        }
-
-        // 找不到就尽量保留当前 index（可能因过滤变化而越界）
-        if let Some(i) = self.table_state.selected() {
-            if i >= self.view_rows.len() {
-                self.table_state.select(self.view_rows.len().checked_sub(1));
-            }
-        }
+        self.clamp_selection();
         self.ensure_visible();
     }
 

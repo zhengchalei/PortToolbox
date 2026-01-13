@@ -56,7 +56,7 @@ fn parse_args() -> CliArgs {
 }
 
 fn run_snapshot() -> anyhow::Result<()> {
-    // 关键逻辑：用于非交互验证/调试：采集一次端口数据并打印（不会进入 TUI）。
+    // 关键逻辑：用于非交互验证/调试：采集一次端口数据并打印（不会进入 TUI）。  
     let mut collector = collector::default_collector();
     let mut app = App::new();
     app.refresh_system();
@@ -64,17 +64,55 @@ fn run_snapshot() -> anyhow::Result<()> {
     let listeners = collector.collect()?;
     app.update_listeners(listeners);
 
-    println!("PORT\tPROTO\tPID\tPROCESS\tUSER\tMEM\tSTATE");
-    for r in app.view_rows() {
+    println!("PORT\tPIDS\tPID\tPROCESS\tPROTO\tSTATE");
+    for g in app.view_groups() {
+        let rows = app.group_rows(g);
+
+        let mut has_tcp4 = false;
+        let mut has_tcp6 = false;
+        for r in rows {
+            match r.proto {
+                "TCP4" => has_tcp4 = true,
+                "TCP6" => has_tcp6 = true,
+                _ => {}
+            }
+        }
+        let proto = match (has_tcp4, has_tcp6) {
+            (true, true) => "TCP4/6".to_string(),
+            (true, false) => "TCP4".to_string(),
+            (false, true) => "TCP6".to_string(),
+            (false, false) => "-".to_string(),
+        };
+
+        let mut pids: Vec<u32> = rows.iter().filter_map(|r| r.pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+
+        let pid = if pids.len() == 1 {
+            pids[0].to_string()
+        } else {
+            "-".to_string()
+        };
+
+        let process = match pids.len() {
+            0 => "-".to_string(),
+            1 => {
+                let pid = pids[0];
+                rows.iter()
+                    .find(|r| r.pid == Some(pid))
+                    .map(|r| r.process_name.clone())
+                    .unwrap_or_else(|| "-".to_string())
+            }
+            n => format!("{} +{}", rows[0].process_name, n - 1),
+        };
+
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            r.port,
-            r.proto,
-            r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
-            r.process_name,
-            r.user,
-            format::human_bytes(r.mem_bytes),
-            r.state
+            "{}\t{}\t{}\t{}\t{}\tLISTEN",
+            g.port,
+            pids.len(),
+            pid,
+            process,
+            proto
         );
     }
     Ok(())
@@ -191,7 +229,7 @@ fn handle_kill_modal(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
                     .unwrap_or_else(|e| app.set_status(format!("结束失败: {e:#}")));
                 app.force_refresh();
             } else {
-                app.set_status("当前行没有 PID，无法结束进程".to_string());
+                app.set_status("当前端口没有 PID，无法结束进程".to_string());
             }
         }
         KeyCode::Char('f') | KeyCode::Char('F') => {
@@ -202,7 +240,7 @@ fn handle_kill_modal(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
                     .unwrap_or_else(|e| app.set_status(format!("强制结束失败: {e:#}")));
                 app.force_refresh();
             } else {
-                app.set_status("当前行没有 PID，无法强制结束进程".to_string());
+                app.set_status("当前端口没有 PID，无法强制结束进程".to_string());
             }
         }
         _ => {}
@@ -244,9 +282,7 @@ fn handle_key_nav(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
         KeyCode::Right | KeyCode::Char('d') | KeyCode::Char('D') => app.open_detail(),
         KeyCode::Left => app.close_detail(),
         KeyCode::Esc => {
-            if app.show_detail() {
-                app.close_detail();
-            } else if !app.filter().is_empty() {
+            if !app.filter().is_empty() {
                 app.clear_filter();
             }
         }
@@ -254,7 +290,21 @@ fn handle_key_nav(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
             if app.selected_pid().is_some() {
                 app.open_kill_modal();
             } else {
-                app.set_status("当前行没有 PID，无法结束进程".to_string());
+                let msg = match app.selected_group_rows() {
+                    None => "未选中任何端口".to_string(),
+                    Some(rows) if rows.is_empty() => "未选中任何端口".to_string(),
+                    Some(rows) => {
+                        let mut pids: Vec<u32> = rows.iter().filter_map(|r| r.pid).collect();
+                        pids.sort_unstable();
+                        pids.dedup();
+                        match pids.len() {
+                            0 => "当前端口没有 PID，无法结束进程".to_string(),
+                            1 => "当前端口包含未知 PID，无法安全结束进程".to_string(),
+                            n => format!("该端口对应多个 PID（{n}），请在详情中确认后再结束"),
+                        }
+                    }
+                };
+                app.set_status(msg);
             }
         }
         KeyCode::Down => app.select_next(),

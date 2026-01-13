@@ -158,36 +158,86 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .bottom_margin(0);
 
     let rows: Vec<Row> = app
-        .view_rows()
+        .view_groups()
         .iter()
-        .map(|r| {
+        .map(|g| {
+            let group_rows = app.group_rows(g);
+
+            let mut has_tcp4 = false;
+            let mut has_tcp6 = false;
+            for r in group_rows {
+                match r.proto {
+                    "TCP4" => has_tcp4 = true,
+                    "TCP6" => has_tcp6 = true,
+                    _ => {}
+                }
+            }
+            let proto_summary = match (has_tcp4, has_tcp6) {
+                (true, true) => "TCP4/6".to_string(),
+                (true, false) => "TCP4".to_string(),
+                (false, true) => "TCP6".to_string(),
+                (false, false) => "-".to_string(),
+            };
+
+            let mut pids: Vec<u32> = group_rows.iter().filter_map(|r| r.pid).collect();
+            pids.sort_unstable();
+            pids.dedup();
+
+            let pid_summary = match pids.len() {
+                0 => "-".to_string(),
+                1 => pids[0].to_string(),
+                n => format!("{n}pids"),
+            };
+
+            let (process_name, user, mem_bytes) = match pids.len() {
+                0 => ("-".to_string(), "-".to_string(), 0u64),
+                1 => {
+                    let pid = pids[0];
+                    let r = group_rows
+                        .iter()
+                        .find(|r| r.pid == Some(pid))
+                        .unwrap_or(&group_rows[0]);
+                    (r.process_name.clone(), r.user.clone(), r.mem_bytes)
+                }
+                n => (
+                    format!("{} +{}", group_rows[0].process_name, n - 1),
+                    "-".to_string(),
+                    0u64,
+                ),
+            };
+
             let mut cells: Vec<ratatui::widgets::Cell> = Vec::new();
             cells.push(ratatui::widgets::Cell::from(Span::styled(
-                r.port.to_string(),
+                g.port.to_string(),
                 Style::new().fg(Color::Yellow),
             )));
             if cols.show_proto {
-                cells.push(ratatui::widgets::Cell::from(r.proto));
+                cells.push(ratatui::widgets::Cell::from(proto_summary));
             }
-            cells.push(ratatui::widgets::Cell::from(
-                r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
-            ));
+            cells.push(ratatui::widgets::Cell::from(pid_summary));
             cells.push(ratatui::widgets::Cell::from(format::truncate_with_ellipsis(
-                &r.process_name,
+                &process_name,
                 process_col_width,
             )));
             if cols.show_user {
-                cells.push(ratatui::widgets::Cell::from(r.user.clone()));
+                cells.push(ratatui::widgets::Cell::from(user));
             }
             if cols.show_mem {
-                cells.push(ratatui::widgets::Cell::from(format::human_bytes(r.mem_bytes)));
+                let mem = if pids.len() == 1 {
+                    format::human_bytes(mem_bytes)
+                } else {
+                    "-".to_string()
+                };
+                cells.push(ratatui::widgets::Cell::from(mem));
             }
-            let state_style = if r.state == "LISTEN" {
+
+            let state = group_rows.first().map(|r| r.state).unwrap_or("-");
+            let state_style = if state == "LISTEN" {
                 Style::new().fg(Color::Green)
             } else {
                 Style::new().fg(Color::Gray)
             };
-            cells.push(ratatui::widgets::Cell::from(Span::styled(r.state, state_style)));
+            cells.push(ratatui::widgets::Cell::from(Span::styled(state, state_style)));
 
             Row::new(cells)
         })
@@ -213,7 +263,7 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .block(
             Block::bordered()
                 .border_set(border::ROUNDED)
-                .title("TCP LISTEN"),
+                .title("TCP LISTEN（按端口分组）"),
         )
         .column_spacing(1)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
@@ -223,24 +273,126 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().border_set(border::ROUNDED).title("DETAIL");
+    let block = Block::bordered().border_set(border::ROUNDED).title("DETAIL");  
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let detail = match app.selected_row() {
-        Some(r) => vec![
-            Line::from(vec![Span::styled("PID: ", Style::new().fg(Color::Gray)), Span::raw(r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()))]),
-            Line::from(vec![Span::styled("ADDR: ", Style::new().fg(Color::Gray)), Span::raw(r.local_addr.clone())]),
-            Line::from(vec![Span::styled("PORT: ", Style::new().fg(Color::Gray)), Span::raw(r.port.to_string())]),
-            Line::from(vec![Span::styled("PROTO: ", Style::new().fg(Color::Gray)), Span::raw(r.proto)]),
-            Line::from(vec![Span::styled("STATE: ", Style::new().fg(Color::Gray)), Span::styled(r.state, Style::new().fg(Color::Green))]),
-            Line::from(vec![Span::styled("PROC: ", Style::new().fg(Color::Gray)), Span::raw(r.process_name.clone())]),
-            Line::from(vec![Span::styled("USER: ", Style::new().fg(Color::Gray)), Span::raw(r.user.clone())]),
-            Line::from(vec![Span::styled("MEM: ", Style::new().fg(Color::Gray)), Span::raw(format::human_bytes(r.mem_bytes))]),
-            Line::from(vec![Span::styled("EXE: ", Style::new().fg(Color::Gray)), Span::raw(r.exe.clone())]),
-            Line::from(vec![Span::styled("CMD: ", Style::new().fg(Color::Gray)), Span::raw(r.cmd.clone())]),
-        ],
-        None => vec![Line::from(Span::styled("未选中任何行", Style::new().fg(Color::Gray)))],
+    let detail = match app.selected_group_rows() {
+        Some(rows) if !rows.is_empty() => {
+            use std::collections::BTreeMap;
+
+            #[derive(Clone, Debug)]
+            struct ProcAgg {
+                pid: Option<u32>,
+                process_name: String,
+                user: String,
+                mem_bytes: u64,
+                exe: String,
+                cmd: String,
+                has_tcp4: bool,
+                has_tcp6: bool,
+                addrs: Vec<String>,
+            }
+
+            let mut procs: BTreeMap<Option<u32>, ProcAgg> = BTreeMap::new();
+            for r in rows {
+                let entry = procs.entry(r.pid).or_insert_with(|| ProcAgg {
+                    pid: r.pid,
+                    process_name: r.process_name.clone(),
+                    user: r.user.clone(),
+                    mem_bytes: r.mem_bytes,
+                    exe: r.exe.clone(),
+                    cmd: r.cmd.clone(),
+                    has_tcp4: false,
+                    has_tcp6: false,
+                    addrs: Vec::new(),
+                });
+
+                match r.proto {
+                    "TCP4" => entry.has_tcp4 = true,
+                    "TCP6" => entry.has_tcp6 = true,
+                    _ => {}
+                }
+
+                if r.local_addr != "-" && !entry.addrs.iter().any(|a| a == &r.local_addr) {
+                    entry.addrs.push(r.local_addr.clone());
+                }
+            }
+
+            let port = rows[0].port;
+            let pid_count = procs.keys().filter(|p| p.is_some()).count();
+
+            let mut lines: Vec<Line> = Vec::new();
+            lines.push(Line::from(vec![
+                Span::styled("PORT: ", Style::new().fg(Color::Gray)),
+                Span::raw(port.to_string()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("PIDS: ", Style::new().fg(Color::Gray)),
+                Span::raw(pid_count.to_string()),
+                Span::raw("  "),
+                Span::styled("LISTENERS: ", Style::new().fg(Color::Gray)),
+                Span::raw(rows.len().to_string()),
+            ]));
+            lines.push(Line::from(""));
+
+            for agg in procs.values() {
+                let pid_text = agg
+                    .pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let proto_text = match (agg.has_tcp4, agg.has_tcp6) {
+                    (true, true) => "TCP4/6",
+                    (true, false) => "TCP4",
+                    (false, true) => "TCP6",
+                    (false, false) => "-",
+                };
+                let addr_text = if agg.addrs.is_empty() {
+                    "-".to_string()
+                } else {
+                    agg.addrs.join(", ")
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled("PID: ", Style::new().fg(Color::Gray)),
+                    Span::raw(pid_text),
+                    Span::raw("  "),
+                    Span::styled("PROTO: ", Style::new().fg(Color::Gray)),
+                    Span::raw(proto_text),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("PROC: ", Style::new().fg(Color::Gray)),
+                    Span::raw(agg.process_name.clone()),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("USER: ", Style::new().fg(Color::Gray)),
+                    Span::raw(agg.user.clone()),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("MEM: ", Style::new().fg(Color::Gray)),
+                    Span::raw(format::human_bytes(agg.mem_bytes)),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("ADDR: ", Style::new().fg(Color::Gray)),
+                    Span::raw(addr_text),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("EXE: ", Style::new().fg(Color::Gray)),
+                    Span::raw(agg.exe.clone()),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("CMD: ", Style::new().fg(Color::Gray)),
+                    Span::raw(agg.cmd.clone()),
+                ]));
+                lines.push(Line::from(""));
+            }
+
+            lines
+        }
+        _ => vec![Line::from(Span::styled(
+            "未选中任何端口",
+            Style::new().fg(Color::Gray),
+        ))],
     };
 
     frame.render_widget(
@@ -310,15 +462,18 @@ fn draw_kill_modal(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
-    let mut lines = match app
-        .selected_row()
-        .and_then(|r| r.pid.map(|p| (p, r.process_name.clone(), r.port)))
-    {
-        Some((pid, name, port)) => {
+    let mut lines = match (app.selected_pid(), app.selected_group_rows()) {
+        (Some(pid), Some(rows)) if !rows.is_empty() => {
+            let port = rows[0].port;
+            let name = rows
+                .iter()
+                .find(|r| r.pid == Some(pid))
+                .map(|r| r.process_name.clone())
+                .unwrap_or_else(|| "-".to_string());
             let name = format::truncate_with_ellipsis(&name, inner.width as usize);
             vec![Line::from(format!("PID={pid}  :{port}")), Line::from(name)]
         }
-        None => vec![Line::from("当前行没有 PID")],
+        _ => vec![Line::from("当前端口没有可结束的 PID")],
     };
 
     lines.push(Line::from(""));
