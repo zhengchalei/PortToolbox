@@ -15,6 +15,40 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn display_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+pub fn truncate_with_ellipsis(s: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_width {
+        return s.to_string();
+    }
+
+    let ellipsis = "…";
+    let ellipsis_width = display_width(ellipsis);
+    if max_width <= ellipsis_width {
+        return ellipsis.to_string();
+    }
+
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in s.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width.saturating_add(ch_width).saturating_add(ellipsis_width) > max_width {
+            break;
+        }
+        out.push(ch);
+        width = width.saturating_add(ch_width);
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 pub fn fuzzy_match(filter: &str, port: u16, process: &str) -> bool {
     if filter.trim().is_empty() {
         return true;
@@ -23,4 +57,3 @@ pub fn fuzzy_match(filter: &str, port: u16, process: &str) -> bool {
     let p = process.to_ascii_lowercase();
     p.contains(&f) || port.to_string().contains(&f)
 }
-

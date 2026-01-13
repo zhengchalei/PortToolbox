@@ -107,6 +107,27 @@ fn compute_columns(width: u16) -> Columns {
 
 fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let cols = compute_columns(area.width);
+    let highlight_symbol = "➔ ";
+
+    // 尽量按真实可用宽度做文本截断（表格不会自动显示省略号）。
+    let inner_width = area.width.saturating_sub(2); // block borders
+    let col_count = 4u16
+        + if cols.show_proto { 1 } else { 0 }
+        + if cols.show_user { 1 } else { 0 }
+        + if cols.show_mem { 1 } else { 0 };
+    let spacing = col_count.saturating_sub(1); // column_spacing=1
+    let highlight_width = format::display_width(highlight_symbol) as u16;
+    let fixed_without_process = 6u16 // PORT
+        + if cols.show_proto { 6 } else { 0 }
+        + 8u16 // PID
+        + if cols.show_user { 12 } else { 0 }
+        + if cols.show_mem { 8 } else { 0 }
+        + 8u16; // STATE
+    let process_col_width = inner_width
+        .saturating_sub(highlight_width)
+        .saturating_sub(spacing)
+        .saturating_sub(fixed_without_process)
+        .max(1) as usize;
 
     // 估算可视行数：扣掉 Block 边框与表头。
     let viewport_rows = area
@@ -151,7 +172,10 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
             cells.push(ratatui::widgets::Cell::from(
                 r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
             ));
-            cells.push(ratatui::widgets::Cell::from(r.process_name.clone()));
+            cells.push(ratatui::widgets::Cell::from(format::truncate_with_ellipsis(
+                &r.process_name,
+                process_col_width,
+            )));
             if cols.show_user {
                 cells.push(ratatui::widgets::Cell::from(r.user.clone()));
             }
@@ -193,7 +217,7 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         )
         .column_spacing(1)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("➔ ");
+        .highlight_symbol(highlight_symbol);
 
     frame.render_stateful_widget(table, area, app.table_state_mut());
 }
@@ -232,8 +256,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         .split(area);
 
     let mode = match app.mode() {
-        crate::app::AppMode::Edit => Span::styled("EDIT", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        crate::app::AppMode::Navigation => Span::styled("NAV", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        crate::app::AppMode::Edit => {
+            Span::styled("FILTER", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        }
+        crate::app::AppMode::Navigation => {
+            Span::styled("LIST", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        }
     };
 
     let cursor = if app.mode() == crate::app::AppMode::Edit && app.cursor_on() {
@@ -253,8 +281,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     ]);
 
     let help = match app.mode() {
-        crate::app::AppMode::Edit => "Tab/Enter=导航  Esc=清空  Backspace=删除  Q/Ctrl+C=退出",
-        crate::app::AppMode::Navigation => "j/k/↑/↓=移动  g/G=首尾  PgUp/PgDn=翻页  K=Kill  D=Detail  R=Refresh  /=编辑  Q/Ctrl+C=退出",
+        crate::app::AppMode::Edit => {
+            "Enter=确认返回  Esc=清空并退出  Backspace=删除  ↑/↓=移动  Q/Ctrl+C=退出"
+        }
+        crate::app::AppMode::Navigation => {
+            "↑/↓=移动  PgUp/PgDn=翻页  Home/End=首尾  →=详情  ←=列表  :=筛选  k=Kill  r=刷新  Q/Ctrl+C=退出"
+        }
     };
 
     frame.render_widget(Paragraph::new(line1), chunks[0]);
@@ -278,24 +310,26 @@ fn draw_kill_modal(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
-    let target = app
+    let mut lines = match app
         .selected_row()
         .and_then(|r| r.pid.map(|p| (p, r.process_name.clone(), r.port)))
-        .map(|(pid, name, port)| format!("PID={pid}  {name}  :{port}"))
-        .unwrap_or_else(|| "当前行没有 PID".to_string());
+    {
+        Some((pid, name, port)) => {
+            let name = format::truncate_with_ellipsis(&name, inner.width as usize);
+            vec![Line::from(format!("PID={pid}  :{port}")), Line::from(name)]
+        }
+        None => vec![Line::from("当前行没有 PID")],
+    };
 
-    let lines = vec![
-        Line::from(target),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Y", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw("=Normal  "),
-            Span::styled("F", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)),
-            Span::raw("=Force  "),
-            Span::styled("Esc", Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD)),
-            Span::raw("=Cancel"),
-        ]),
-    ];
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Y", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::raw("=Normal  "),
+        Span::styled("F", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::raw("=Force  "),
+        Span::styled("Esc", Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD)),
+        Span::raw("=Cancel"),
+    ]));
 
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
 }

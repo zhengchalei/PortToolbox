@@ -8,7 +8,7 @@ mod ui;
 use anyhow::Context;
 use app::{App, AppMode};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -153,6 +153,12 @@ fn run(
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
+    // 关键逻辑：Windows/部分终端会同时上报 Press/Release；如果不滤掉 Release，
+    // 会导致按一次键被当作两次输入（例如输入 `d` 变成 `dd`）。
+    if matches!(key.kind, KeyEventKind::Release) {
+        return Ok(false);
+    }
+
     // 通用：安全退出
     if key.code == KeyCode::Char('q')
         || key.code == KeyCode::Char('Q')
@@ -206,15 +212,20 @@ fn handle_kill_modal(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
 
 fn handle_key_edit(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
     match key.code {
-        KeyCode::Esc => app.clear_filter(),
-        KeyCode::Backspace => app.backspace_filter(),
-        KeyCode::Enter => {
+        KeyCode::Esc => {
+            app.clear_filter();
             app.set_mode(AppMode::Navigation);
-            app.select_first_row();
         }
-        KeyCode::Tab => app.set_mode(AppMode::Navigation),
+        KeyCode::Backspace => app.backspace_filter(),
+        KeyCode::Enter | KeyCode::Tab => app.set_mode(AppMode::Navigation),
         KeyCode::BackTab => {}
         KeyCode::Char('/') => {}
+        KeyCode::Up => app.select_prev(),
+        KeyCode::Down => app.select_next(),
+        KeyCode::PageDown => app.page_down(),
+        KeyCode::PageUp => app.page_up(),
+        KeyCode::Home => app.select_first_row(),
+        KeyCode::End => app.select_last_row(),
         KeyCode::Char(c) => {
             // 关键逻辑：编辑模式下，输入直接写入过滤器（实时增量过滤）。
             if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) {
@@ -228,14 +239,28 @@ fn handle_key_edit(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
 
 fn handle_key_nav(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
     match key.code {
-        KeyCode::Char('/') | KeyCode::BackTab => app.set_mode(AppMode::Edit),
+        KeyCode::Char(':') | KeyCode::Char('/') | KeyCode::BackTab => app.set_mode(AppMode::Edit),
         KeyCode::Char('r') | KeyCode::Char('R') => app.force_refresh(),
-        KeyCode::Char('d') | KeyCode::Char('D') => app.toggle_detail(),
-        KeyCode::Char('K') => app.open_kill_modal(),
-        KeyCode::Char('j') | KeyCode::Down => app.select_next(),
-        KeyCode::Char('k') | KeyCode::Up => app.select_prev(),
-        KeyCode::Char('g') => app.select_first_row(),
-        KeyCode::Char('G') => app.select_last_row(),
+        KeyCode::Right | KeyCode::Char('d') | KeyCode::Char('D') => app.open_detail(),
+        KeyCode::Left => app.close_detail(),
+        KeyCode::Esc => {
+            if app.show_detail() {
+                app.close_detail();
+            } else if !app.filter().is_empty() {
+                app.clear_filter();
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Char('K') => {
+            if app.selected_pid().is_some() {
+                app.open_kill_modal();
+            } else {
+                app.set_status("当前行没有 PID，无法结束进程".to_string());
+            }
+        }
+        KeyCode::Down => app.select_next(),
+        KeyCode::Up => app.select_prev(),
+        KeyCode::Home | KeyCode::Char('g') => app.select_first_row(),
+        KeyCode::End | KeyCode::Char('G') => app.select_last_row(),
         KeyCode::PageDown => app.page_down(),
         KeyCode::PageUp => app.page_up(),
         KeyCode::Tab => {}

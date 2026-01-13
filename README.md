@@ -8,6 +8,7 @@
 - 自动退出（便于验证）：`cargo run -- --run-seconds=10`
 
 ## 主要按键
-- Edit 模式（默认）：直接输入过滤；`Tab/Enter` 进入导航；`Esc` 清空
-- Navigation 模式：`j/k` 或 `↑/↓` 移动；`g/G` 首尾；`PgUp/PgDn` 翻页
-- 通用：`K` 结束进程（弹窗里 `Y`=Normal `F`=Force）；`D` 详情；`R` 刷新；`Q`/`Ctrl+C` 退出
+- 列表模式（默认）：`↑/↓` 移动；`PgUp/PgDn` 翻页；`Home/End` 首尾；`→` 打开详情；`←` 关闭详情
+- 筛选模式：在列表按 `:` 进入；直接输入过滤；`Enter` 确认退出；`Esc` 清空并退出
+- 结束进程：列表按 `k` 打开确认；弹窗内 `Y`=Normal `F`=Force `Esc`=Cancel
+- 通用：`r` 刷新；`q`/`Ctrl+C` 退出

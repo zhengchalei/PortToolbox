@@ -56,7 +56,7 @@ impl App {
         system.refresh_all();
 
         let mut app = Self {
-            mode: AppMode::Edit,
+            mode: AppMode::Navigation,
             filter: String::new(),
             cursor_on: true,
             last_blink: Instant::now(),
@@ -98,8 +98,12 @@ impl App {
         self.show_detail
     }
 
-    pub fn toggle_detail(&mut self) {
-        self.show_detail = !self.show_detail;
+    pub fn open_detail(&mut self) {
+        self.show_detail = true;
+    }
+
+    pub fn close_detail(&mut self) {
+        self.show_detail = false;
     }
 
     pub fn kill_modal_open(&self) -> bool {
