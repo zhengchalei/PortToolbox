@@ -7,4 +7,4 @@
 [x] 验证：cargo build
 [x] 验证：cargo run -- --snapshot
 [x] 验证：cargo run -- --run-seconds=3（手动交互）
-[ ] Git：commit + merge 回 master
+[x] Git：commit + merge 回 master
