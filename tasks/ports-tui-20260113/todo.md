@@ -9,4 +9,4 @@
 [x] 验证：cargo build
 [x] 验证：cargo run -- --snapshot
 [x] 验证：cargo run -- --run-seconds=3（手动交互回归）
-[ ] Git：提交并合并回 master
+[x] Git：提交并合并回 master
